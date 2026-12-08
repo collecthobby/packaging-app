@@ -176,46 +176,44 @@ except Exception as e:
     st.stop()
 
 # ==========================================
-# 上部: 左右2カラム（マスタ確認＆入力フォーム）
+# 上部: 📋 登録マスタ情報
 # ==========================================
-col_left, col_right = st.columns([5, 7])
+st.subheader("📋 登録マスタ情報")
+tabs = st.tabs(["📦 商品", "📐 箱"] + list(shipping_masters.keys()))
 
-# ------------------------------------------
-# 左カラム: 📋 登録マスタ情報
-# ------------------------------------------
-with col_left:
-    st.subheader("📋 登録マスタ情報")
-    tabs = st.tabs(["📦 商品", "📐 箱"] + list(shipping_masters.keys()))
-    
-    selected_from_table = []
-    with tabs[0]:
-        st.caption("👈 チェックボックスを選択すると右側に反映されます")
-        event = st.dataframe(df_master, use_container_width=True, on_select="rerun", selection_mode="multi-row")
-        if event and event.selection and event.selection.rows:
-            selected_from_table = df_master.index[event.selection.rows].tolist()
+selected_from_table = []
+with tabs[0]:
+    st.caption("👇 チェックボックスを選択すると下の「注文シミュレーション」に反映されます")
+    event = st.dataframe(df_master, use_container_width=True, on_select="rerun", selection_mode="multi-row")
+    if event and event.selection and event.selection.rows:
+        selected_from_table = df_master.index[event.selection.rows].tolist()
 
-    with tabs[1]:
-        st.dataframe(df_boxes, use_container_width=True)
+with tabs[1]:
+    st.dataframe(df_boxes, use_container_width=True)
 
-    for i, (m_name, m_info) in enumerate(shipping_masters.items()):
-        with tabs[i + 2]:
-            st.dataframe(m_info["df"], use_container_width=True)
-        
-    if st.button("🔄 最新データに更新"):
-        st.rerun()
+for i, (m_name, m_info) in enumerate(shipping_masters.items()):
+    with tabs[i + 2]:
+        st.dataframe(m_info["df"], use_container_width=True)
 
-# ------------------------------------------
-# 右カラム: 🛒 注文シミュレーション設定
-# ------------------------------------------
-with col_right:
-    st.subheader("🛒 注文シミュレーション")
+if st.button("🔄 最新データに更新"):
+    st.rerun()
 
+st.markdown("---")
+
+# ==========================================
+# 中部: 🛒 注文シミュレーション設定
+# ==========================================
+st.subheader("🛒 注文シミュレーション")
+
+# 横幅が広くなったので、マージン設定と商品選択を横並びに配置してスッキリさせます
+sim_col1, sim_col2 = st.columns([3, 7])
+with sim_col1:
     buffer_margin = st.number_input(
         "🛡️ 緩衝材マージン (全各辺加算: cm)",
         min_value=0.0, max_value=10.0, value=2.0, step=0.5,
         help="商品のまとめサイズに対して一律でこのcm数を加算して箱サイズと判定します。"
     )
-
+with sim_col2:
     selected_ids = st.multiselect(
         "商品を選択してください", 
         options=df_master.index,
@@ -223,135 +221,135 @@ with col_right:
         format_func=lambda x: f"{x}: {df_master.loc[x, '商品名']}"
     )
 
-    item_quantities = {}
-    if selected_ids:
-        st.write("**数量設定:**")
-        q_cols = st.columns(min(len(selected_ids), 3))
-        for idx, item_id in enumerate(selected_ids):
-            item_name = df_master.loc[item_id, '商品名']
-            col_target = q_cols[idx % 3]
-            qty = col_target.number_input(f"{item_name}", min_value=1, max_value=50, value=1, key=f"qty_{item_id}")
-            item_quantities[item_id] = qty
+item_quantities = {}
+if selected_ids:
+    st.write("**数量設定:**")
+    # 横幅が広くなったので最大4列まで並べてコンパクトに表示
+    q_cols = st.columns(min(len(selected_ids), 4))
+    for idx, item_id in enumerate(selected_ids):
+        item_name = df_master.loc[item_id, '商品名']
+        col_target = q_cols[idx % 4]
+        qty = col_target.number_input(f"{item_name}", min_value=1, max_value=50, value=1, key=f"qty_{item_id}")
+        item_quantities[item_id] = qty
 
-    def calculate_min_bounding_box(items_list, margin):
-        total_items = len(items_list)
-        if total_items == 0:
-            return []
+def calculate_min_bounding_box(items_list, margin):
+    total_items = len(items_list)
+    if total_items == 0:
+        return []
 
-        def get_orientations(w, h, d):
-            return list(set(itertools.permutations([w, h, d])))
+    def get_orientations(w, h, d):
+        return list(set(itertools.permutations([w, h, d])))
 
-        best_bounding_boxes = []
+    best_bounding_boxes = []
 
-        if len(set([it['id'] for it in items_list])) == 1:
-            item_spec = items_list[0]
-            w, h, d = item_spec['w'], item_spec['h'], item_spec['d']
-            orientations = get_orientations(w, h, d)
+    if len(set([it['id'] for it in items_list])) == 1:
+        item_spec = items_list[0]
+        w, h, d = item_spec['w'], item_spec['h'], item_spec['d']
+        orientations = get_orientations(w, h, d)
 
-            factors = []
-            for x in range(1, total_items + 1):
-                for y in range(1, total_items + 1):
-                    for z in range(1, total_items + 1):
-                        if x * y * z >= total_items:
-                            factors.append((x, y, z))
+        factors = []
+        for x in range(1, total_items + 1):
+            for y in range(1, total_items + 1):
+                for z in range(1, total_items + 1):
+                    if x * y * z >= total_items:
+                        factors.append((x, y, z))
 
-            for fx, fy, fz in factors:
-                for ow, oh, od in orientations:
-                    raw_w = ow * fx
-                    raw_h = oh * fy
-                    raw_d = od * fz
-                    best_bounding_boxes.append((raw_w + margin, raw_h + margin, raw_d + margin, raw_w, raw_h, raw_d))
-        else:
-            grid_patterns = []
-            for x in range(1, total_items + 1):
-                for y in range(1, total_items + 1):
-                    for z in range(1, total_items + 1):
-                        if x * y * z >= total_items:
-                            grid_patterns.append((x, y, z))
+        for fx, fy, fz in factors:
+            for ow, oh, od in orientations:
+                raw_w = ow * fx
+                raw_h = oh * fy
+                raw_d = od * fz
+                best_bounding_boxes.append((raw_w + margin, raw_h + margin, raw_d + margin, raw_w, raw_h, raw_d))
+    else:
+        grid_patterns = []
+        for x in range(1, total_items + 1):
+            for y in range(1, total_items + 1):
+                for z in range(1, total_items + 1):
+                    if x * y * z >= total_items:
+                        grid_patterns.append((x, y, z))
 
-            for gx, gy, gz in grid_patterns:
-                dim_x, dim_y, dim_z = [], [], []
-                for idx, it in enumerate(items_list):
-                    dims = sorted([it['w'], it['h'], it['d']], reverse=True)
-                    dim_x.append(dims[0]); dim_y.append(dims[1]); dim_z.append(dims[2])
+        for gx, gy, gz in grid_patterns:
+            dim_x, dim_y, dim_z = [], [], []
+            for idx, it in enumerate(items_list):
+                dims = sorted([it['w'], it['h'], it['d']], reverse=True)
+                dim_x.append(dims[0]); dim_y.append(dims[1]); dim_z.append(dims[2])
 
-                raw_w = max(dim_x) * gx; raw_h = max(dim_y) * gy; raw_d = max(dim_z) * gz
+            raw_w = max(dim_x) * gx; raw_h = max(dim_y) * gy; raw_d = max(dim_z) * gz
 
-                for ow, oh, od in get_orientations(raw_w, raw_h, raw_d):
-                    best_bounding_boxes.append((ow + margin, oh + margin, od + margin, ow, oh, od))
+            for ow, oh, od in get_orientations(raw_w, raw_h, raw_d):
+                best_bounding_boxes.append((ow + margin, oh + margin, od + margin, ow, oh, od))
 
-        return best_bounding_boxes
+    return best_bounding_boxes
 
-    # --- 汎用送料計算ロジック ---
-    def calc_carrier_cost(df_shipping, total_3sum, total_weight_kg, box_volume_cm3, rule_type, divisor=5000.0, box_dims=None, custom_check=None):
-        results = {}
-        ignore_cols = ["サイズ区分", "サイズ", "重量上限(kg)", "重量上限", "3辺合計上限(cm)", "3辺合計上限"]
-        carriers = [c for c in df_shipping.columns if c not in ignore_cols]
+# --- 汎用送料計算ロジック ---
+def calc_carrier_cost(df_shipping, total_3sum, total_weight_kg, box_volume_cm3, rule_type, divisor=5000.0, box_dims=None, custom_check=None):
+    results = {}
+    ignore_cols = ["サイズ区分", "サイズ", "重量上限(kg)", "重量上限", "3辺合計上限(cm)", "3辺合計上限"]
+    carriers = [c for c in df_shipping.columns if c not in ignore_cols]
 
-        df_sorted = df_shipping.copy()
+    df_sorted = df_shipping.copy()
 
-        # カスタムチェック判定（関数が設定されている場合のみ呼び出し）
-        if box_dims and custom_check:
-            sorted_dims = sorted(box_dims, reverse=True)  # [最長辺, 中間辺, 最短辺]
-            is_valid, reason = custom_check(sorted_dims, total_3sum, float(total_weight_kg))
-            if not is_valid:
-                for c in carriers:
-                    results[c] = {"cost": 0, "cat": reason, "weight_used": float(total_weight_kg)}
-                return results
-
-        if rule_type == "dom":
-            size_col = next((c for c in df_sorted.columns if "サイズ" in c), None)
-            weight_col = next((c for c in df_sorted.columns if "重量" in c), None)
-            if not size_col: return results
-
-            df_sorted[size_col] = df_sorted[size_col].apply(lambda x: float(clean_decimal(x)))
-            if weight_col:
-                df_sorted[weight_col] = df_sorted[weight_col].apply(lambda x: float(clean_decimal(x)))
-            df_sorted = df_sorted.sort_values(by=size_col)
-
+    # カスタムチェック判定（関数が設定されている場合のみ呼び出し）
+    if box_dims and custom_check:
+        sorted_dims = sorted(box_dims, reverse=True)  # [最長辺, 中間辺, 最短辺]
+        is_valid, reason = custom_check(sorted_dims, total_3sum, float(total_weight_kg))
+        if not is_valid:
             for c in carriers:
-                matched = False
-                for _, row in df_sorted.iterrows():
-                    sz_limit = row[size_col]
-                    wt_limit = float(row[weight_col]) if weight_col else 999.0
-                    if total_3sum <= sz_limit and float(total_weight_kg) <= wt_limit:
-                        cost = int(clean_decimal(row[c]))
-                        results[c] = {"cost": cost, "cat": f"{int(sz_limit)}サイズ", "weight_used": float(total_weight_kg)}
-                        matched = True
-                        break
-                if not matched:
-                    results[c] = {"cost": 0, "cat": "規格外", "weight_used": float(total_weight_kg)}
-        else:
-            volumetric_weight = box_volume_cm3 / float(divisor)
-            effective_weight = max(float(total_weight_kg), volumetric_weight)
+                results[c] = {"cost": 0, "cat": reason, "weight_used": float(total_weight_kg)}
+            return results
 
-            weight_col = next((c for c in df_sorted.columns if "重量" in c), None)
-            size_col = next((c for c in df_sorted.columns if "3辺" in c or "サイズ" in c), None)
-            if not weight_col: return results
+    if rule_type == "dom":
+        size_col = next((c for c in df_sorted.columns if "サイズ" in c), None)
+        weight_col = next((c for c in df_sorted.columns if "重量" in c), None)
+        if not size_col: return results
 
+        df_sorted[size_col] = df_sorted[size_col].apply(lambda x: float(clean_decimal(x)))
+        if weight_col:
             df_sorted[weight_col] = df_sorted[weight_col].apply(lambda x: float(clean_decimal(x)))
-            if size_col:
-                df_sorted[size_col] = df_sorted[size_col].apply(lambda x: float(clean_decimal(x)))
-            df_sorted = df_sorted.sort_values(by=weight_col)
+        df_sorted = df_sorted.sort_values(by=size_col)
 
-            for c in carriers:
-                matched = False
-                for _, row in df_sorted.iterrows():
-                    wt_limit = row[weight_col]
-                    sz_limit = float(row[size_col]) if size_col else 999.0
-                    
-                    if effective_weight <= wt_limit and total_3sum <= sz_limit:
-                        cost = int(clean_decimal(row[c]))
-                        results[c] = {"cost": cost, "cat": f"~{wt_limit:.1f}kg区分", "weight_used": effective_weight, "vol_weight": volumetric_weight}
-                        matched = True
-                        break
-                if not matched:
-                    results[c] = {"cost": 0, "cat": "規格外", "weight_used": effective_weight, "vol_weight": volumetric_weight}
+        for c in carriers:
+            matched = False
+            for _, row in df_sorted.iterrows():
+                sz_limit = row[size_col]
+                wt_limit = float(row[weight_col]) if weight_col else 999.0
+                if total_3sum <= sz_limit and float(total_weight_kg) <= wt_limit:
+                    cost = int(clean_decimal(row[c]))
+                    results[c] = {"cost": cost, "cat": f"{int(sz_limit)}サイズ", "weight_used": float(total_weight_kg)}
+                    matched = True
+                    break
+            if not matched:
+                results[c] = {"cost": 0, "cat": "規格外", "weight_used": float(total_weight_kg)}
+    else:
+        volumetric_weight = box_volume_cm3 / float(divisor)
+        effective_weight = max(float(total_weight_kg), volumetric_weight)
+
+        weight_col = next((c for c in df_sorted.columns if "重量" in c), None)
+        size_col = next((c for c in df_sorted.columns if "3辺" in c or "サイズ" in c), None)
+        if not weight_col: return results
+
+        df_sorted[weight_col] = df_sorted[weight_col].apply(lambda x: float(clean_decimal(x)))
+        if size_col:
+            df_sorted[size_col] = df_sorted[size_col].apply(lambda x: float(clean_decimal(x)))
+        df_sorted = df_sorted.sort_values(by=weight_col)
+
+        for c in carriers:
+            matched = False
+            for _, row in df_sorted.iterrows():
+                wt_limit = row[weight_col]
+                sz_limit = float(row[size_col]) if size_col else 999.0
                 
-        return results
+                if effective_weight <= wt_limit and total_3sum <= sz_limit:
+                    cost = int(clean_decimal(row[c]))
+                    results[c] = {"cost": cost, "cat": f"~{wt_limit:.1f}kg区分", "weight_used": effective_weight, "vol_weight": volumetric_weight}
+                    matched = True
+                    break
+            if not matched:
+                results[c] = {"cost": 0, "cat": "規格外", "weight_used": effective_weight, "vol_weight": volumetric_weight}
+            
+    return results
 
 do_calc = st.button("🚀 発送方法を一括計算", type="primary", use_container_width=True)
-
 # ==========================================
 # 中部: 全計算結果を一発全表示
 # ==========================================
