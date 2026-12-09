@@ -127,10 +127,13 @@ def load_all_masters():
     if "商品ID" in df_items.columns:
         df_items = df_items.set_index("商品ID")
 
-    # --- 2. 箱マスタ ---
-    df_boxes = pd.read_csv(get_sheet_url("箱マスタ")).dropna(how="all")
+   # --- 2. 箱マスタ ---
+    df_boxes = pd.read_csv(get_sheet_url("箱マスタ")).dropna(how="all").dropna(how="all", axis=1)
     df_boxes = df_boxes.loc[:, df_boxes.columns.notna()]
     df_boxes.columns = df_boxes.columns.astype(str).str.strip()
+    df_boxes = df_boxes.loc[:, ~df_boxes.columns.str.contains(r'^Unnamed', case=False, regex=True)]
+    df_boxes = df_boxes.loc[:, ~df_boxes.columns.isin(["", "nan", "None"])]
+    df_boxes = df_boxes.dropna(how="all", axis=1)
 
     box_col_map = {}
     for col in df_boxes.columns:
