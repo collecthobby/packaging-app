@@ -35,6 +35,14 @@ def clean_decimal(val) -> Decimal:
         return Decimal('0')
 
 
+def parse_optional_float(val):
+    """空欄や0以下なら None、正の数値なら float を返す"""
+    if pd.isna(val) or str(val).strip() == "":
+        return None
+    num = float(clean_decimal(val))
+    return num if num > 0 else None
+
+
 def parse_fuel_surcharge(val) -> float:
     """
     燃料サーチャージの入力値を割合（float: 例 15% -> 0.15）に正規化する
@@ -53,7 +61,6 @@ def parse_fuel_surcharge(val) -> float:
     if num <= 0:
         return 0.0
 
-    # "%"表記がある、または1以上の数値（例: 15 -> 15%）なら100で割る
     if has_percent or num >= 1.0:
         return num / 100.0
     return num
@@ -65,16 +72,8 @@ def get_sheet_url(sheet_name: str) -> str:
 
 
 # ==========================================
-# 3. 配送ルール別・カスタム制限チェック関数
+# 3. 配送ルール別・制限チェック関数（数値上限＋特殊ルール）
 # ==========================================
-def parse_optional_float(val):
-    """空欄なら None、数値が入っていれば float を返す"""
-    if pd.isna(val) or str(val).strip() == "":
-        return None
-    num = float(clean_decimal(val))
-    return num if num > 0 else None
-
-
 def check_speedpak_girth(dims, total_3sum, total_weight_kg):
     """特殊ルール例：胴回り（最長辺 + 2*(中間辺+最短辺)）<= 274cm"""
     length, width, height = dims[0], dims[1], dims[2]
@@ -185,9 +184,17 @@ def load_all_masters():
 
                 zone = str(row["エリア区分"]).strip() if "エリア区分" in df_config.columns and pd.notna(row["エリア区分"]) else "dom"
                 r_type = str(row["計算方式"]).strip() if "計算方式" in df_config.columns and pd.notna(row["計算方式"]) else zone
-                divisor = float(clean_decimal(row["容積係数"])) if "容積係数" in df_config.columns and pd.notna(row["容積係数"]) and clean_decimal(row["容積係数"]) > 0 else 5000.0
+                divisor = parse_optional_float(row["容積係数"]) if "容積係数" in df_config.columns else None
+                divisor = divisor if divisor is not None else 5000.0
                 fuel_rate = parse_fuel_surcharge(row["燃料サーチャージ"]) if "燃料サーチャージ" in df_config.columns else 0.0
-                check_key = str(row["制限ルール"]).strip() if "制限ルール" in df_config.columns and pd.notna(row["制限ルール"]) else ""
+
+                max_edge_cm = parse_optional_float(row["最長辺上限(cm)"]) if "最長辺上限(cm)" in df_config.columns else None
+                max_3sum_cm = parse_optional_float(row["3辺合計上限(cm)"]) if "3辺合計上限(cm)" in df_config.columns else None
+                max_weight_kg = parse_optional_float(row["重量上限(kg)"]) if "重量上限(kg)" in df_config.columns else None
+
+                special_key = str(row["特殊ルール"]).strip() if "特殊ルール" in df_config.columns and pd.notna(row["特殊ルール"]) else ""
+                if special_key.lower() == "nan":
+                    special_key = ""
 
                 rules_config.append({
                     "sheet": sheet_name,
@@ -195,19 +202,22 @@ def load_all_masters():
                     "type": r_type,
                     "divisor": divisor,
                     "fuel_rate": fuel_rate,
-                    "custom_check": CUSTOM_CHECK_MAP.get(check_key, None),
+                    "max_edge_cm": max_edge_cm,
+                    "max_3sum_cm": max_3sum_cm,
+                    "max_weight_kg": max_weight_kg,
+                    "special_key": special_key,
+                    "custom_check": CUSTOM_CHECK_MAP.get(special_key, None),
                 })
     except Exception:
         # 「配送ルール管理」シートがまだ無い場合のフォールバック
         rules_config = [
-            {"sheet": "ヤフオクおてがる配送(日本郵便)", "zone": "dom", "type": "dom", "fuel_rate": 0.0},
-            {"sheet": "ヤフオクおてがる配送(ヤマト運輸)", "zone": "dom", "type": "dom", "fuel_rate": 0.0},
-            {"sheet": "佐川急便_飛脚", "zone": "dom", "type": "dom", "fuel_rate": 0.0},
-            {"sheet": "国際エアパケット(米国)", "zone": "intl", "type": "intl", "divisor": 99999999.0, "fuel_rate": 0.0, "custom_check": check_small_packet_limits},
-            {"sheet": "eBay SpeedPAK Economy", "zone": "intl", "type": "intl", "divisor": 8000.0, "fuel_rate": 0.0, "custom_check": check_speedpak_limits},
+            {"sheet": "ヤフオクおてがる配送(日本郵便)", "zone": "dom", "type": "dom", "divisor": 5000.0, "fuel_rate": 0.0},
+            {"sheet": "ヤフオクおてがる配送(ヤマト運輸)", "zone": "dom", "type": "dom", "divisor": 5000.0, "fuel_rate": 0.0},
+            {"sheet": "佐川急便_飛脚", "zone": "dom", "type": "dom", "divisor": 5000.0, "fuel_rate": 0.0},
+            {"sheet": "国際エアパケット(米国)", "zone": "intl", "type": "intl", "divisor": 99999999.0, "fuel_rate": 0.0, "max_edge_cm": 60.0, "max_3sum_cm": 90.0, "max_weight_kg": 2.0},
+            {"sheet": "eBay SpeedPAK Economy", "zone": "intl", "type": "intl", "divisor": 8000.0, "fuel_rate": 0.0, "max_edge_cm": 66.0, "special_key": "speedpak_girth", "custom_check": check_speedpak_girth},
         ]
 
-    # 各シートの実データを読み込み（シート名をそのままキーにする）
     shipping_masters = {}
     for cfg in rules_config:
         sheet_name = cfg["sheet"]
@@ -221,6 +231,10 @@ def load_all_masters():
                 "type": cfg["type"],
                 "divisor": cfg.get("divisor", 5000.0),
                 "fuel_rate": cfg.get("fuel_rate", 0.0),
+                "max_edge_cm": cfg.get("max_edge_cm"),
+                "max_3sum_cm": cfg.get("max_3sum_cm"),
+                "max_weight_kg": cfg.get("max_weight_kg"),
+                "special_key": cfg.get("special_key", ""),
                 "custom_check": cfg.get("custom_check", None),
             }
         except Exception:
@@ -266,8 +280,20 @@ for idx, (sheet_name, rule_info) in enumerate(shipping_masters.items()):
     with tabs[idx + 2]:
         zone_badge = "🇯🇵 国内発送" if rule_info["zone"] == "dom" else "🌏 海外発送"
         fuel_pct = rule_info["fuel_rate"] * 100
+
+        limits_parts = []
+        if rule_info.get("max_edge_cm") is not None:
+            limits_parts.append(f"最長辺≤{rule_info['max_edge_cm']:g}cm")
+        if rule_info.get("max_3sum_cm") is not None:
+            limits_parts.append(f"3辺≤{rule_info['max_3sum_cm']:g}cm")
+        if rule_info.get("max_weight_kg") is not None:
+            limits_parts.append(f"重量≤{rule_info['max_weight_kg']:g}kg")
+        if rule_info.get("special_key"):
+            limits_parts.append(f"特殊:{rule_info['special_key']}")
+        limits_str = " / ".join(limits_parts) if limits_parts else "なし"
+
         st.caption(
             f"区分: {zone_badge} ｜ 計算方式: {rule_info['type']} ｜ "
-            f"容積係数: {rule_info['divisor']:g} ｜ ⛽ 燃料サーチャージ: **{fuel_pct:.1f}%**"
+            f"容積係数: {rule_info['divisor']:g} ｜ ⛽ 燃料サーチャージ: **{fuel_pct:.1f}%** ｜ 制限: {limits_str}"
         )
         st.dataframe(rule_info["df"], use_container_width=True)
