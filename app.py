@@ -67,20 +67,17 @@ def get_sheet_url(sheet_name: str) -> str:
 # ==========================================
 # 3. 配送ルール別・カスタム制限チェック関数
 # ==========================================
-def check_small_packet_limits(dims, total_3sum, total_weight_kg):
-    if dims[0] > 60.0:
-        return False, "規格外(最長辺60cm超)"
-    if total_3sum > 90.0:
-        return False, "規格外(3辺合計90cm超)"
-    if total_weight_kg > 2.0:
-        return False, "規格外(重量2kg超)"
-    return True, ""
+def parse_optional_float(val):
+    """空欄なら None、数値が入っていれば float を返す"""
+    if pd.isna(val) or str(val).strip() == "":
+        return None
+    num = float(clean_decimal(val))
+    return num if num > 0 else None
 
 
-def check_speedpak_limits(dims, total_3sum, total_weight_kg):
+def check_speedpak_girth(dims, total_3sum, total_weight_kg):
+    """特殊ルール例：胴回り（最長辺 + 2*(中間辺+最短辺)）<= 274cm"""
     length, width, height = dims[0], dims[1], dims[2]
-    if length > 66.0:
-        return False, "規格外(長さ66cm超)"
     girth = length + 2 * (width + height)
     if girth > 274.0:
         return False, "規格外(胴回り274cm超)"
@@ -88,9 +85,35 @@ def check_speedpak_limits(dims, total_3sum, total_weight_kg):
 
 
 CUSTOM_CHECK_MAP = {
-    "small_packet": check_small_packet_limits,
-    "speedpak": check_speedpak_limits,
+    "speedpak_girth": check_speedpak_girth,
 }
+
+
+def evaluate_rule_limits(dims, total_3sum, total_weight_kg, rule_info):
+    """
+    シートの数値上限 ＋ 特殊ルールの両方をまとめて判定する共通関数
+    dims: [最長辺, 中間辺, 最短辺]
+    """
+    max_edge_limit = rule_info.get("max_edge_cm")
+    sum3_limit = rule_info.get("max_3sum_cm")
+    weight_limit = rule_info.get("max_weight_kg")
+    special_fn = rule_info.get("custom_check")
+
+    if max_edge_limit is not None and dims[0] > max_edge_limit:
+        return False, f"規格外(最長辺{max_edge_limit:g}cm超)"
+
+    if sum3_limit is not None and total_3sum > sum3_limit:
+        return False, f"規格外(3辺合計{sum3_limit:g}cm超)"
+
+    if weight_limit is not None and total_weight_kg > weight_limit:
+        return False, f"規格外(重量{weight_limit:g}kg超)"
+
+    if special_fn is not None:
+        ok, reason = special_fn(dims, total_3sum, total_weight_kg)
+        if not ok:
+            return False, reason
+
+    return True, ""
 
 
 # ==========================================
