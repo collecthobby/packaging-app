@@ -14,7 +14,6 @@ st.set_page_config(
 )
 st.title("📦 梱包・送料・資材費 一括シミュレーションシステム")
 
-# GoogleスプレッドシートID（変更なし）
 SHEET_ID = "13ijkSncdvliXRxUVKVl_xglaxPHTgOD8_hdQFXgE0pc"
 
 
@@ -22,7 +21,6 @@ SHEET_ID = "13ijkSncdvliXRxUVKVl_xglaxPHTgOD8_hdQFXgE0pc"
 # 2. 汎用ユーティリティ関数
 # ==========================================
 def clean_decimal(val) -> Decimal:
-    """入力値をクリーニングして安全にDecimal型へ変換する"""
     if pd.isna(val):
         return Decimal('0')
     val_str = str(val).strip()
@@ -37,8 +35,31 @@ def clean_decimal(val) -> Decimal:
         return Decimal('0')
 
 
+def parse_fuel_surcharge(val) -> float:
+    """
+    燃料サーチャージの入力値を割合（float: 例 15% -> 0.15）に正規化する
+    - "15%" や "15" -> 0.15 (15%)
+    - "0.15" -> 0.15 (15%)
+    - 空欄や 0 -> 0.0 (0%)
+    """
+    if pd.isna(val):
+        return 0.0
+    val_str = str(val).strip()
+    if not val_str:
+        return 0.0
+
+    has_percent = "%" in val_str or "％" in val_str
+    num = float(clean_decimal(val_str))
+    if num <= 0:
+        return 0.0
+
+    # "%"表記がある、または1以上の数値（例: 15 -> 15%）なら100で割る
+    if has_percent or num >= 1.0:
+        return num / 100.0
+    return num
+
+
 def get_sheet_url(sheet_name: str) -> str:
-    """シート名からCSVエクスポート用URLを生成する"""
     encoded_name = quote(sheet_name)
     return f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/gviz/tq?tqx=out:csv&sheet={encoded_name}"
 
@@ -47,7 +68,6 @@ def get_sheet_url(sheet_name: str) -> str:
 # 3. 配送ルール別・カスタム制限チェック関数
 # ==========================================
 def check_small_packet_limits(dims, total_3sum, total_weight_kg):
-    """小形包装物規格チェック（最長辺60cm・3辺合計90cm・重量2kg以内）"""
     if dims[0] > 60.0:
         return False, "規格外(最長辺60cm超)"
     if total_3sum > 90.0:
@@ -58,7 +78,6 @@ def check_small_packet_limits(dims, total_3sum, total_weight_kg):
 
 
 def check_speedpak_limits(dims, total_3sum, total_weight_kg):
-    """eBay SpeedPAK Economy 規格チェック（最長辺66cm・胴回り274cm以内）"""
     length, width, height = dims[0], dims[1], dims[2]
     if length > 66.0:
         return False, "規格外(長さ66cm超)"
@@ -68,13 +87,17 @@ def check_speedpak_limits(dims, total_3sum, total_weight_kg):
     return True, ""
 
 
+CUSTOM_CHECK_MAP = {
+    "small_packet": check_small_packet_limits,
+    "speedpak": check_speedpak_limits,
+}
+
+
 # ==========================================
-# 4. スプレッドシート読み込み処理（キャッシュ対応）
+# 4. スプレッドシート読み込み処理（完全連動対応）
 # ==========================================
 @st.cache_data(ttl=600)
 def load_all_masters():
-    """商品・箱・各送料マスタを一括読み込みして整形する"""
-
     # --- 1. 商品マスタ ---
     df_items = pd.read_csv(get_sheet_url("商品マスタ")).dropna(how="all")
     df_items.columns = df_items.columns.astype(str).str.strip()
@@ -87,7 +110,6 @@ def load_all_masters():
     df_boxes = df_boxes.loc[:, df_boxes.columns.notna()]
     df_boxes.columns = df_boxes.columns.astype(str).str.strip()
 
-    # 列名の標準化（箱代・単価列にも対応）
     box_col_map = {}
     for col in df_boxes.columns:
         if "箱" in col and "名" in col:
@@ -105,8 +127,6 @@ def load_all_masters():
 
     df_boxes = df_boxes.rename(columns=box_col_map)
     df_boxes = df_boxes.loc[:, ~df_boxes.columns.duplicated(keep="first")]
-
-    # 箱単価列がスプレッドシートにまだ無い場合は0円で補完
     if "箱単価(円)" not in df_boxes.columns:
         df_boxes["箱単価(円)"] = 0
 
@@ -120,91 +140,96 @@ def load_all_masters():
         df = df.loc[:, ~df.columns.duplicated(keep="first")]
         return df
 
-    # --- 4. 配送ルール辞書定義（zoneで国内/海外を識別） ---
+    # --- 4. 「配送ルール管理」シートから動的読み込み ---
+    rules_config = []
+    sync_mode = "デフォルト定義"
+
+    try:
+        df_config = pd.read_csv(get_sheet_url("配送ルール管理")).dropna(how="all")
+        df_config.columns = df_config.columns.astype(str).str.strip()
+
+        if "シート名" in df_config.columns:
+            sync_mode = "スプレッドシート連動（配送ルール管理）"
+            for _, row in df_config.iterrows():
+                if "有効" in df_config.columns and pd.notna(row["有効"]):
+                    flag = str(row["有効"]).strip().upper()
+                    if flag in ["FALSE", "0", "無効", "×", "NO"]:
+                        continue
+
+                sheet_name = str(row["シート名"]).strip()
+                if not sheet_name or sheet_name == "nan":
+                    continue
+
+                zone = str(row["エリア区分"]).strip() if "エリア区分" in df_config.columns and pd.notna(row["エリア区分"]) else "dom"
+                r_type = str(row["計算方式"]).strip() if "計算方式" in df_config.columns and pd.notna(row["計算方式"]) else zone
+                divisor = float(clean_decimal(row["容積係数"])) if "容積係数" in df_config.columns and pd.notna(row["容積係数"]) and clean_decimal(row["容積係数"]) > 0 else 5000.0
+                fuel_rate = parse_fuel_surcharge(row["燃料サーチャージ"]) if "燃料サーチャージ" in df_config.columns else 0.0
+                check_key = str(row["制限ルール"]).strip() if "制限ルール" in df_config.columns and pd.notna(row["制限ルール"]) else ""
+
+                rules_config.append({
+                    "sheet": sheet_name,
+                    "zone": zone,
+                    "type": r_type,
+                    "divisor": divisor,
+                    "fuel_rate": fuel_rate,
+                    "custom_check": CUSTOM_CHECK_MAP.get(check_key, None),
+                })
+    except Exception:
+        # 「配送ルール管理」シートがまだ無い場合のフォールバック
+        rules_config = [
+            {"sheet": "ヤフオクおてがる配送(日本郵便)", "zone": "dom", "type": "dom", "fuel_rate": 0.0},
+            {"sheet": "ヤフオクおてがる配送(ヤマト運輸)", "zone": "dom", "type": "dom", "fuel_rate": 0.0},
+            {"sheet": "佐川急便_飛脚", "zone": "dom", "type": "dom", "fuel_rate": 0.0},
+            {"sheet": "国際エアパケット(米国)", "zone": "intl", "type": "intl", "divisor": 99999999.0, "fuel_rate": 0.0, "custom_check": check_small_packet_limits},
+            {"sheet": "eBay SpeedPAK Economy", "zone": "intl", "type": "intl", "divisor": 8000.0, "fuel_rate": 0.0, "custom_check": check_speedpak_limits},
+        ]
+
+    # 各シートの実データを読み込み（シート名をそのままキーにする）
     shipping_masters = {}
-
-    rules_config = [
-        {
-            "key": "🚚 ヤフオクゆうパック",
-            "sheet": "ヤフオクおてがる配送(日本郵便)",
-            "zone": "dom",
-            "type": "dom",
-        },
-        {
-            "key": "🐱 ヤフオクヤマト",
-            "sheet": "ヤフオクおてがる配送(ヤマト運輸)",
-            "zone": "dom",
-            "type": "dom",
-        },
-        {
-            "key": "🚛 佐川急便 (サイズ基準)",
-            "sheet": "佐川急便_飛脚",
-            "zone": "dom",
-            "type": "dom",
-        },
-        {
-            "key": "✈️ 国際エアパケット(米国)",
-            "sheet": "国際エアパケット(米国)",
-            "zone": "intl",
-            "type": "intl",
-            "divisor": 99999999.0,
-            "custom_check": check_small_packet_limits,
-        },
-        {
-            "key": "📦 eBay SpeedPAK Economy",
-            "sheet": "eBay SpeedPAK Economy",
-            "zone": "intl",
-            "type": "intl",
-            "divisor": 8000.0,
-            "custom_check": check_speedpak_limits,
-        },
-    ]
-
     for cfg in rules_config:
+        sheet_name = cfg["sheet"]
         try:
-            df_s = clean_shipping_df(cfg["sheet"])
-            shipping_masters[cfg["key"]] = {
+            df_s = clean_shipping_df(sheet_name)
+            if "商品ID" in df_s.columns or "箱名称" in df_s.columns:
+                continue
+            shipping_masters[sheet_name] = {
                 "df": df_s,
                 "zone": cfg["zone"],
                 "type": cfg["type"],
                 "divisor": cfg.get("divisor", 5000.0),
+                "fuel_rate": cfg.get("fuel_rate", 0.0),
                 "custom_check": cfg.get("custom_check", None),
             }
         except Exception:
-            pass  # 該当シートがまだ存在しない場合はスキップ
+            pass
 
-    return df_items, df_boxes, shipping_masters
+    return df_items, df_boxes, shipping_masters, sync_mode
 
 
 # ==========================================
-# 5. データ読み込み実行
+# 5. データ読み込み＆画面表示
 # ==========================================
 try:
-    df_master, df_boxes, shipping_masters = load_all_masters()
+    df_master, df_boxes, shipping_masters, sync_mode = load_all_masters()
 except Exception as e:
     st.error("⚠️ スプレッドシートの読み込みに失敗しました：")
     st.exception(e)
     st.stop()
 
-
-# ==========================================
-# 6. 画面表示：マスタデータ確認ビュー
-# ==========================================
 header_col1, header_col2 = st.columns([8, 2])
 with header_col1:
     st.subheader("📋 登録マスタ一覧")
+    st.caption(f"連携モード: **{sync_mode}**")
 with header_col2:
     if st.button("🔄 最新データに更新", use_container_width=True):
         st.cache_data.clear()
         st.rerun()
 
-# サマリー指標の表示
 m_col1, m_col2, m_col3 = st.columns(3)
 m_col1.metric("登録商品数", f"{len(df_master)} 件")
 m_col2.metric("登録箱数", f"{len(df_boxes)} 種類")
 m_col3.metric("有効な配送ルール数", f"{len(shipping_masters)} ルール")
 
-# タブで全マスタを切り替え表示
 tab_labels = ["📦 商品マスタ", "📐 箱マスタ"] + list(shipping_masters.keys())
 tabs = st.tabs(tab_labels)
 
@@ -214,8 +239,12 @@ with tabs[0]:
 with tabs[1]:
     st.dataframe(df_boxes, use_container_width=True)
 
-for idx, (rule_name, rule_info) in enumerate(shipping_masters.items()):
+for idx, (sheet_name, rule_info) in enumerate(shipping_masters.items()):
     with tabs[idx + 2]:
         zone_badge = "🇯🇵 国内発送" if rule_info["zone"] == "dom" else "🌏 海外発送"
-        st.caption(f"区分: {zone_badge} ｜ 計算方式: {rule_info['type']} ｜ 容積係数: {rule_info['divisor']}")
+        fuel_pct = rule_info["fuel_rate"] * 100
+        st.caption(
+            f"区分: {zone_badge} ｜ 計算方式: {rule_info['type']} ｜ "
+            f"容積係数: {rule_info['divisor']:g} ｜ ⛽ 燃料サーチャージ: **{fuel_pct:.1f}%**"
+        )
         st.dataframe(rule_info["df"], use_container_width=True)
