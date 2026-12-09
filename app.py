@@ -87,6 +87,19 @@ CUSTOM_CHECK_MAP = {
     "speedpak_girth": check_speedpak_girth,
 }
 
+def check_ems_girth(dims, total_3sum, total_weight_kg):
+    """EMS制限チェック：長さ＋横周（最長辺 + 2*(中間辺+最短辺)）<= 275cm (2.75m)"""
+    length, width, height = dims[0], dims[1], dims[2]
+    length_plus_girth = length + 2 * (width + height)
+    if length_plus_girth > 275.0:
+        return False, "規格外(長さ+横周275cm超)"
+    return True, ""
+
+
+CUSTOM_CHECK_MAP = {
+    "speedpak_girth": check_speedpak_girth,
+    "ems_girth": check_ems_girth,
+}
 
 def evaluate_rule_limits(dims, total_3sum, total_weight_kg, rule_info):
     """
