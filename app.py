@@ -468,4 +468,80 @@ with header_col2:
         st.rerun()
 
 m_col1, m_col2, m_col3 = st.columns(3)
-m_col1.metric("登録商品
+m_col1.metric("登録商品数", f"{len(df_master)} 件")
+m_col2.metric("登録箱数", f"{len(df_boxes)} 種類")
+m_col3.metric("有効な配送ルール数", f"{len(shipping_masters)} ルール")
+
+tab_labels = ["📦 商品マスタ", "📐 箱マスタ"] + list(shipping_masters.keys())
+tabs = st.tabs(tab_labels)
+
+with tabs[0]:
+    st.dataframe(df_master, use_container_width=True)
+
+with tabs[1]:
+    if shipping_masters:
+        c1, c2 = st.columns([2, 1])
+        with c1:
+            selected_rule_for_box = st.selectbox(
+                "送料を計算する配送ルールを選択",
+                options=list(shipping_masters.keys()),
+                key="box_tab_rule_select",
+            )
+        with c2:
+            extra_wt = st.number_input(
+                "内容物重量 (kg)",
+                min_value=0.0,
+                max_value=100.0,
+                value=0.0,
+                step=0.1,
+                key="box_tab_extra_wt",
+            )
+
+        df_boxes_view = df_boxes.copy()
+        rule_obj = shipping_masters[selected_rule_for_box]
+
+        judged_weights = []
+        ship_costs = []
+        total_costs = []
+        statuses = []
+
+        for _, b_row in df_boxes_view.iterrows():
+            fee, status, used_wt = estimate_shipping_for_box(
+                b_row, rule_obj, extra_weight_kg=extra_wt
+            )
+            box_price = int(clean_decimal(b_row.get("箱単価(円)", 0)))
+            judged_weights.append(used_wt)
+            ship_costs.append(fee if fee is not None else pd.NA)
+            total_costs.append((fee + box_price) if fee is not None else pd.NA)
+            statuses.append(status)
+
+        df_boxes_view["判定重量(kg)"] = judged_weights
+        df_boxes_view["想定送料(円)"] = ship_costs
+        df_boxes_view["箱代＋送料(円)"] = total_costs
+        df_boxes_view["判定"] = statuses
+
+        st.dataframe(df_boxes_view, use_container_width=True)
+    else:
+        st.dataframe(df_boxes, use_container_width=True)
+
+for idx, (sheet_name, rule_info) in enumerate(shipping_masters.items()):
+    with tabs[idx + 2]:
+        zone_badge = "🇯🇵 国内発送" if rule_info["zone"] == "dom" else "🌏 海外発送"
+        fuel_pct = rule_info["fuel_rate"] * 100
+
+        limits_parts = []
+        if rule_info.get("max_edge_cm") is not None:
+            limits_parts.append(f"最長辺≤{rule_info['max_edge_cm']:g}cm")
+        if rule_info.get("max_3sum_cm") is not None:
+            limits_parts.append(f"3辺≤{rule_info['max_3sum_cm']:g}cm")
+        if rule_info.get("max_weight_kg") is not None:
+            limits_parts.append(f"重量≤{rule_info['max_weight_kg']:g}kg")
+        if rule_info.get("special_key"):
+            limits_parts.append(f"特殊:{rule_info['special_key']}")
+        limits_str = " / ".join(limits_parts) if limits_parts else "なし"
+
+        st.caption(
+            f"区分: {zone_badge} ｜ 計算方式: {rule_info['type']} ｜ "
+            f"容積係数: {rule_info['divisor']:g} ｜ ⛽ 燃料サーチャージ: **{fuel_pct:.1f}%** ｜ 制限: {limits_str}"
+        )
+        st.dataframe(rule_info["df"], use_container_width=True)
