@@ -1,8 +1,9 @@
-import streamlit as st
-import pandas as pd
-from urllib.parse import quote
-from decimal import Decimal
 import re
+from decimal import Decimal
+from urllib.parse import quote
+
+import pandas as pd
+import streamlit as st
 
 # ==========================================
 # 1. 画面基本設定
@@ -10,7 +11,7 @@ import re
 st.set_page_config(
     page_title="梱包・送料・資材費 一括シミュレーションシステム",
     page_icon="📦",
-    layout="wide"
+    layout="wide",
 )
 st.title("📦 梱包・送料・資材費 一括シミュレーションシステム")
 
@@ -23,17 +24,17 @@ SHEET_ID = "13ijkSncdvliXRxUVKVl_xglaxPHTgOD8_hdQFXgE0pc"
 def clean_decimal(val) -> Decimal:
     """入力値をクリーニングして安全にDecimal型へ変換する"""
     if pd.isna(val):
-        return Decimal('0')
+        return Decimal("0")
     val_str = str(val).strip()
-    val_str = val_str.translate(str.maketrans('０１２３４５６７８９．', '0123456789.'))
-    val_str = val_str.replace(',', '')
-    val_str = re.sub(r'[^0-9.]', '', val_str)
+    val_str = val_str.translate(str.maketrans("０１２３４５６７８９．", "0123456789."))
+    val_str = val_str.replace(",", "")
+    val_str = re.sub(r"[^0-9.]", "", val_str)
     if not val_str:
-        return Decimal('0')
+        return Decimal("0")
     try:
         return Decimal(val_str)
     except Exception:
-        return Decimal('0')
+        return Decimal("0")
 
 
 def parse_optional_float(val):
@@ -138,7 +139,93 @@ def evaluate_rule_limits(dims, total_3sum, total_weight_kg, rule_info):
 
 
 # ==========================================
-# 4. スプレッドシート読み込み処理（完全連動対応）
+# 4. 箱ごとの想定送料計算ヘルパー
+# ==========================================
+def estimate_shipping_for_box(box_row: pd.Series, rule_info: dict, extra_weight_kg: float = 0.0):
+    """
+    箱1つ（＋任意の追加重量kg）に対する送料と制限判定を返す
+    戻り値: (送料_int_or_None, 備考_str)
+    """
+    df_rate = rule_info.get("df")
+    if df_rate is None or df_rate.empty:
+        return None, "料金表なし"
+
+    w = float(clean_decimal(box_row.get("幅(cm)", 0)))
+    h = float(clean_decimal(box_row.get("高さ(cm)", 0)))
+    d = float(clean_decimal(box_row.get("奥行(cm)", 0)))
+    box_wt = float(clean_decimal(box_row.get("箱重量(kg)", 0)))
+
+    dims = sorted([w, h, d], reverse=True)
+    total_3sum = sum(dims)
+    total_weight_kg = box_wt + extra_weight_kg
+
+    # 制限ルールチェック
+    ok, reason = evaluate_rule_limits(dims, total_3sum, total_weight_kg, rule_info)
+    if not ok:
+        return None, reason
+
+    # 判定用重量（計算方式が intl かつ容積係数 > 0 の場合は容積重量と比較）
+    calc_weight = total_weight_kg
+    divisor = rule_info.get("divisor", 0.0)
+    if rule_info.get("type") == "intl" and divisor and divisor > 0:
+        vol_weight = (w * h * d) / divisor
+        calc_weight = max(total_weight_kg, vol_weight)
+
+    # 料金列の特定
+    numeric_cols = [
+        c for c in df_rate.columns if any(k in c for k in ["円", "送料", "料金", "価格", "コスト"])
+    ]
+    target_price_col = numeric_cols[0] if numeric_cols else df_rate.columns[-1]
+
+    # サイズ上限列・重量上限列の特定
+    size_limit_cols = [
+        c
+        for c in df_rate.columns
+        if any(k in c for k in ["3辺", "サイズ", "cm"])
+        and any(m in c for m in ["上限", "以下", "まで", "サイズ"])
+    ]
+    weight_limit_cols = [
+        c
+        for c in df_rate.columns
+        if any(k in c for k in ["重量", "kg", "ｇ", "g"])
+        and any(m in c for m in ["上限", "以下", "まで", "重量"])
+    ]
+
+    matched_row = None
+    for _, r_row in df_rate.iterrows():
+        size_ok = True
+        weight_ok = True
+
+        if size_limit_cols:
+            lim_val = float(clean_decimal(r_row[size_limit_cols[0]]))
+            if lim_val > 0 and total_3sum > lim_val:
+                size_ok = False
+
+        if weight_limit_cols:
+            w_col = weight_limit_cols[0]
+            lim_w = float(clean_decimal(r_row[w_col]))
+            if ("g" in w_col.lower() or "ｇ" in w_col) and "kg" not in w_col.lower():
+                lim_w = lim_w / 1000.0
+            if lim_w > 0 and calc_weight > lim_w:
+                weight_ok = False
+
+        if size_ok and weight_ok:
+            matched_row = r_row
+            break
+
+    if matched_row is None:
+        return None, "上限オーバー"
+
+    base_fee = float(clean_decimal(matched_row[target_price_col]))
+    fuel_rate = rule_info.get("fuel_rate", 0.0)
+    final_fee = int(round(base_fee * (1.0 + fuel_rate)))
+
+    note = f"サーチャージ+{fuel_rate * 100:.0f}%" if fuel_rate > 0 else "OK"
+    return final_fee, note
+
+
+# ==========================================
+# 5. スプレッドシート読み込み処理（完全連動対応）
 # ==========================================
 @st.cache_data(ttl=600)
 def load_all_masters():
@@ -147,7 +234,7 @@ def load_all_masters():
     # --- 1. 商品マスタ ---
     df_items = pd.read_csv(get_sheet_url("商品マスタ")).dropna(how="all").dropna(how="all", axis=1)
     df_items.columns = df_items.columns.astype(str).str.strip()
-    df_items = df_items.loc[:, ~df_items.columns.str.contains(r'^Unnamed', case=False, regex=True)]
+    df_items = df_items.loc[:, ~df_items.columns.str.contains(r"^Unnamed", case=False, regex=True)]
     df_items = df_items.loc[:, ~df_items.columns.isin(["", "nan", "None"])]
     df_items = df_items.loc[:, ~df_items.columns.duplicated()]
     if "商品ID" in df_items.columns:
@@ -157,7 +244,7 @@ def load_all_masters():
     df_boxes = pd.read_csv(get_sheet_url("箱マスタ")).dropna(how="all").dropna(how="all", axis=1)
     df_boxes = df_boxes.loc[:, df_boxes.columns.notna()]
     df_boxes.columns = df_boxes.columns.astype(str).str.strip()
-    df_boxes = df_boxes.loc[:, ~df_boxes.columns.str.contains(r'^Unnamed', case=False, regex=True)]
+    df_boxes = df_boxes.loc[:, ~df_boxes.columns.str.contains(r"^Unnamed", case=False, regex=True)]
     df_boxes = df_boxes.loc[:, ~df_boxes.columns.isin(["", "nan", "None"])]
     df_boxes = df_boxes.dropna(how="all", axis=1)
 
@@ -186,7 +273,7 @@ def load_all_masters():
         df = pd.read_csv(get_sheet_url(sheet_name))
         df = df.dropna(how="all").dropna(how="all", axis=1)
         df.columns = df.columns.astype(str).str.strip()
-        df = df.loc[:, ~df.columns.str.contains(r'^Unnamed', case=False, regex=True)]
+        df = df.loc[:, ~df.columns.str.contains(r"^Unnamed", case=False, regex=True)]
         df = df.loc[:, ~df.columns.isin(["", "nan", "None"])]
         df = df.loc[:, ~df.columns.duplicated(keep="first")]
         return df
@@ -211,40 +298,119 @@ def load_all_masters():
                 if not sheet_name or sheet_name == "nan":
                     continue
 
-                zone = str(row["エリア区分"]).strip() if "エリア区分" in df_config.columns and pd.notna(row["エリア区分"]) else "dom"
-                r_type = str(row["計算方式"]).strip() if "計算方式" in df_config.columns and pd.notna(row["計算方式"]) else zone
-                divisor = parse_divisor(row["容積係数"], default=5000.0) if "容積係数" in df_config.columns else 5000.0
-                fuel_rate = parse_fuel_surcharge(row["燃料サーチャージ"]) if "燃料サーチャージ" in df_config.columns else 0.0
+                zone = (
+                    str(row["エリア区分"]).strip()
+                    if "エリア区分" in df_config.columns and pd.notna(row["エリア区分"])
+                    else "dom"
+                )
+                r_type = (
+                    str(row["計算方式"]).strip()
+                    if "計算方式" in df_config.columns and pd.notna(row["計算方式"])
+                    else zone
+                )
+                divisor = (
+                    parse_divisor(row["容積係数"], default=5000.0)
+                    if "容積係数" in df_config.columns
+                    else 5000.0
+                )
+                fuel_rate = (
+                    parse_fuel_surcharge(row["燃料サーチャージ"])
+                    if "燃料サーチャージ" in df_config.columns
+                    else 0.0
+                )
 
-                max_edge_cm = parse_optional_float(row["最長辺上限(cm)"]) if "最長辺上限(cm)" in df_config.columns else None
-                max_3sum_cm = parse_optional_float(row["3辺合計上限(cm)"]) if "3辺合計上限(cm)" in df_config.columns else None
-                max_weight_kg = parse_optional_float(row["重量上限(kg)"]) if "重量上限(kg)" in df_config.columns else None
+                max_edge_cm = (
+                    parse_optional_float(row["最長辺上限(cm)"])
+                    if "最長辺上限(cm)" in df_config.columns
+                    else None
+                )
+                max_3sum_cm = (
+                    parse_optional_float(row["3辺合計上限(cm)"])
+                    if "3辺合計上限(cm)" in df_config.columns
+                    else None
+                )
+                max_weight_kg = (
+                    parse_optional_float(row["重量上限(kg)"])
+                    if "重量上限(kg)" in df_config.columns
+                    else None
+                )
 
-                special_key = str(row["特殊ルール"]).strip() if "特殊ルール" in df_config.columns and pd.notna(row["特殊ルール"]) else ""
+                special_key = (
+                    str(row["特殊ルール"]).strip()
+                    if "特殊ルール" in df_config.columns and pd.notna(row["特殊ルール"])
+                    else ""
+                )
                 if special_key.lower() == "nan":
                     special_key = ""
 
-                rules_config.append({
-                    "sheet": sheet_name,
-                    "zone": zone,
-                    "type": r_type,
-                    "divisor": divisor,
-                    "fuel_rate": fuel_rate,
-                    "max_edge_cm": max_edge_cm,
-                    "max_3sum_cm": max_3sum_cm,
-                    "max_weight_kg": max_weight_kg,
-                    "special_key": special_key,
-                    "custom_check": CUSTOM_CHECK_MAP.get(special_key, None),
-                })
+                rules_config.append(
+                    {
+                        "sheet": sheet_name,
+                        "zone": zone,
+                        "type": r_type,
+                        "divisor": divisor,
+                        "fuel_rate": fuel_rate,
+                        "max_edge_cm": max_edge_cm,
+                        "max_3sum_cm": max_3sum_cm,
+                        "max_weight_kg": max_weight_kg,
+                        "special_key": special_key,
+                        "custom_check": CUSTOM_CHECK_MAP.get(special_key, None),
+                    }
+                )
     except Exception:
         # 「配送ルール管理」シートがまだ無い場合のフォールバック
         rules_config = [
-            {"sheet": "ヤフオクおてがる配送(日本郵便)", "zone": "dom", "type": "dom", "divisor": 5000.0, "fuel_rate": 0.0},
-            {"sheet": "ヤフオクおてがる配送(ヤマト運輸)", "zone": "dom", "type": "dom", "divisor": 5000.0, "fuel_rate": 0.0},
-            {"sheet": "佐川急便_飛脚", "zone": "dom", "type": "dom", "divisor": 5000.0, "fuel_rate": 0.0},
-            {"sheet": "国際エアパケット(米国)", "zone": "intl", "type": "dom", "divisor": 0.0, "fuel_rate": 0.0, "max_edge_cm": 60.0, "max_3sum_cm": 90.0, "max_weight_kg": 2.0},
-            {"sheet": "eBay SpeedPAK Economy", "zone": "intl", "type": "intl", "divisor": 8000.0, "fuel_rate": 0.0, "max_edge_cm": 66.0, "special_key": "speedpak_girth", "custom_check": check_speedpak_girth},
-            {"sheet": "EMS", "zone": "intl", "type": "intl", "divisor": 0.0, "fuel_rate": 0.0, "max_edge_cm": 150.0, "special_key": "ems_girth", "custom_check": check_ems_girth},
+            {
+                "sheet": "ヤフオクおてがる配送(日本郵便)",
+                "zone": "dom",
+                "type": "dom",
+                "divisor": 5000.0,
+                "fuel_rate": 0.0,
+            },
+            {
+                "sheet": "ヤフオクおてがる配送(ヤマト運輸)",
+                "zone": "dom",
+                "type": "dom",
+                "divisor": 5000.0,
+                "fuel_rate": 0.0,
+            },
+            {
+                "sheet": "佐川急便_飛脚",
+                "zone": "dom",
+                "type": "dom",
+                "divisor": 5000.0,
+                "fuel_rate": 0.0,
+            },
+            {
+                "sheet": "国際エアパケット(米国)",
+                "zone": "intl",
+                "type": "dom",
+                "divisor": 0.0,
+                "fuel_rate": 0.0,
+                "max_edge_cm": 60.0,
+                "max_3sum_cm": 90.0,
+                "max_weight_kg": 2.0,
+            },
+            {
+                "sheet": "eBay SpeedPAK Economy",
+                "zone": "intl",
+                "type": "intl",
+                "divisor": 8000.0,
+                "fuel_rate": 0.0,
+                "max_edge_cm": 66.0,
+                "special_key": "speedpak_girth",
+                "custom_check": check_speedpak_girth,
+            },
+            {
+                "sheet": "EMS",
+                "zone": "intl",
+                "type": "intl",
+                "divisor": 0.0,
+                "fuel_rate": 0.0,
+                "max_edge_cm": 150.0,
+                "special_key": "ems_girth",
+                "custom_check": check_ems_girth,
+            },
         ]
 
     shipping_masters = {}
@@ -273,7 +439,7 @@ def load_all_masters():
 
 
 # ==========================================
-# 5. データ読み込み＆画面表示
+# 6. データ読み込み＆画面表示
 # ==========================================
 try:
     df_master, df_boxes, shipping_masters, sync_mode = load_all_masters()
@@ -303,7 +469,45 @@ with tabs[0]:
     st.dataframe(df_master, use_container_width=True)
 
 with tabs[1]:
-    st.dataframe(df_boxes, use_container_width=True)
+    if shipping_masters:
+        c1, c2 = st.columns([2, 1])
+        with c1:
+            selected_rule_for_box = st.selectbox(
+                "送料を計算する配送ルールを選択",
+                options=list(shipping_masters.keys()),
+                key="box_tab_rule_select",
+            )
+        with c2:
+            extra_wt = st.number_input(
+                "内容物重量 (kg)",
+                min_value=0.0,
+                max_value=100.0,
+                value=0.0,
+                step=0.1,
+                key="box_tab_extra_wt",
+            )
+
+        df_boxes_view = df_boxes.copy()
+        rule_obj = shipping_masters[selected_rule_for_box]
+
+        ship_costs = []
+        total_costs = []
+        statuses = []
+
+        for _, b_row in df_boxes_view.iterrows():
+            fee, status = estimate_shipping_for_box(b_row, rule_obj, extra_weight_kg=extra_wt)
+            box_price = int(clean_decimal(b_row.get("箱単価(円)", 0)))
+            ship_costs.append(fee if fee is not None else pd.NA)
+            total_costs.append((fee + box_price) if fee is not None else pd.NA)
+            statuses.append(status)
+
+        df_boxes_view["想定送料(円)"] = ship_costs
+        df_boxes_view["箱代＋送料(円)"] = total_costs
+        df_boxes_view["判定"] = statuses
+
+        st.dataframe(df_boxes_view, use_container_width=True)
+    else:
+        st.dataframe(df_boxes, use_container_width=True)
 
 for idx, (sheet_name, rule_info) in enumerate(shipping_masters.items()):
     with tabs[idx + 2]:
