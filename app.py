@@ -480,12 +480,13 @@ with tabs[0]:
 
 with tabs[1]:
     if shipping_masters:
-        c1, c2 = st.columns([2, 1])
+        c1, c2, c3 = st.columns([2, 1, 1])
         with c1:
-            selected_rule_for_box = st.selectbox(
-                "送料を計算する配送ルールを選択",
+            selected_rules_multi = st.multiselect(
+                "一覧表示する配送ルール（未選択＝すべて表示）",
                 options=list(shipping_masters.keys()),
-                key="box_tab_rule_select",
+                default=[],
+                key="box_tab_rules_multi",
             )
         with c2:
             extra_wt = st.number_input(
@@ -496,34 +497,59 @@ with tabs[1]:
                 step=0.1,
                 key="box_tab_extra_wt",
             )
-
-        df_boxes_view = df_boxes.copy()
-        rule_obj = shipping_masters[selected_rule_for_box]
-
-        judged_weights = []
-        ship_costs = []
-        total_costs = []
-        statuses = []
-
-        for _, b_row in df_boxes_view.iterrows():
-            fee, status, used_wt = estimate_shipping_for_box(
-                b_row, rule_obj, extra_weight_kg=extra_wt
+        with c3:
+            display_mode = st.radio(
+                "表示金額",
+                options=["箱代＋送料(円)", "送料のみ(円)"],
+                horizontal=True,
+                key="box_tab_display_mode",
             )
-            box_price = int(clean_decimal(b_row.get("箱単価(円)", 0)))
-            judged_weights.append(used_wt)
-            ship_costs.append(fee if fee is not None else pd.NA)
-            total_costs.append((fee + box_price) if fee is not None else pd.NA)
-            statuses.append(status)
 
-        df_boxes_view["判定重量(kg)"] = judged_weights
-        df_boxes_view["想定送料(円)"] = ship_costs
-        df_boxes_view["箱代＋送料(円)"] = total_costs
-        df_boxes_view["判定"] = statuses
+        target_rules = selected_rules_multi if selected_rules_multi else list(shipping_masters.keys())
+        df_boxes_view = df_boxes.copy()
+
+        # ルールごとの金額列・ステータス列を作成
+        rule_amount_cols = {}
+        for r_name in target_rules:
+            r_info = shipping_masters[r_name]
+            col_label = f"{r_name} [{'箱+送' if display_mode == '箱代＋送料(円)' else '送料'}]"
+            amounts = []
+            for _, b_row in df_boxes_view.iterrows():
+                fee, status, _ = estimate_shipping_for_box(
+                    b_row, r_info, extra_weight_kg=extra_wt
+                )
+                box_price = int(clean_decimal(b_row.get("箱単価(円)", 0)))
+                if fee is None:
+                    amounts.append(f"× ({status})")
+                else:
+                    val = (fee + box_price) if display_mode == "箱代＋送料(円)" else fee
+                    amounts.append(val)
+            df_boxes_view[col_label] = amounts
+            rule_amount_cols[r_name] = col_label
+
+        # 各箱での最安金額・最安ルールを算出
+        best_prices = []
+        best_rules = []
+        for idx_row in df_boxes_view.index:
+            candidates = []
+            for r_name, col_label in rule_amount_cols.items():
+                v = df_boxes_view.at[idx_row, col_label]
+                if isinstance(v, (int, float)):
+                    candidates.append((v, r_name))
+            if candidates:
+                candidates.sort(key=lambda x: x[0])
+                best_prices.append(candidates[0][0])
+                best_rules.append(candidates[0][1])
+            else:
+                best_prices.append(pd.NA)
+                best_rules.append("対応不可")
+
+        df_boxes_view.insert(len(df_boxes.columns), "最安ルール", best_rules)
+        df_boxes_view.insert(len(df_boxes.columns) + 1, f"最安{display_mode}", best_prices)
 
         st.dataframe(df_boxes_view, use_container_width=True)
     else:
         st.dataframe(df_boxes, use_container_width=True)
-
 for idx, (sheet_name, rule_info) in enumerate(shipping_masters.items()):
     with tabs[idx + 2]:
         zone_badge = "🇯🇵 国内発送" if rule_info["zone"] == "dom" else "🌏 海外発送"
