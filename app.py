@@ -139,11 +139,71 @@ def evaluate_rule_limits(dims, total_3sum, total_weight_kg, rule_info):
 
 
 # ==========================================
-# 4. 箱ごとの想定送料計算ヘルパー
+# 4. 地域列の自動検出＆箱ごとの想定送料計算ヘルパー
 # ==========================================
-def estimate_shipping_for_box(box_row: pd.Series, rule_info: dict, extra_weight_kg: float = 0.0):
+def detect_region_price_cols(df_rate: pd.DataFrame) -> list[str]:
     """
-    箱1つ（＋任意の追加重量kg）に対する送料・制限判定・採用重量を返す
+    料金表DataFrameから地域・ゾーン別の料金列候補を自動抽出する。
+    サイズ・重量・上限・備考などの非料金列は除外する。
+    """
+    if df_rate is None or df_rate.empty:
+        return []
+
+    exclude_keywords = [
+        "サイズ",
+        "3辺",
+        "長さ",
+        "幅",
+        "高さ",
+        "奥行",
+        "cm",
+        "mm",
+        "m",
+        "重量",
+        "重さ",
+        "kg",
+        "ｇ",
+        "g",
+        "容積",
+        "係数",
+        "上限",
+        "下限",
+        "備考",
+        "メモ",
+        "区分",
+        "rule",
+        "note",
+    ]
+    region_cols = []
+    for col in df_rate.columns:
+        col_str = str(col).strip()
+        if not col_str:
+            continue
+        low = col_str.lower()
+        if any(k in low for k in exclude_keywords):
+            continue
+
+        numeric_series = pd.to_numeric(
+            df_rate[col]
+            .astype(str)
+            .str.replace(",", "")
+            .str.extract(r"([0-9]+(?:\.[0-9]+)?)")[0],
+            errors="coerce",
+        )
+        if numeric_series.notna().any():
+            region_cols.append(col_str)
+
+    return region_cols
+
+
+def estimate_shipping_for_box(
+    box_row: pd.Series,
+    rule_info: dict,
+    extra_weight_kg: float = 0.0,
+    price_col: str | None = None,
+):
+    """
+    箱1つ（＋任意の追加重量kg・指定地域列）に対する送料・制限判定・採用重量を返す
     戻り値: (送料_int_or_None, 備考_str, 判定重量_float)
     """
     df_rate = rule_info.get("df")
@@ -176,11 +236,19 @@ def estimate_shipping_for_box(box_row: pd.Series, rule_info: dict, extra_weight_
     if not ok:
         return None, reason, judged_weight
 
-    # 料金列の特定
-    numeric_cols = [
-        c for c in df_rate.columns if any(k in c for k in ["円", "送料", "料金", "価格", "コスト"])
-    ]
-    target_price_col = numeric_cols[0] if numeric_cols else df_rate.columns[-1]
+    # 対象料金列の決定（指定地域列 > 自動検出地域列 > 金額系列名 > 最終列）
+    region_cols = detect_region_price_cols(df_rate)
+    if price_col and price_col in df_rate.columns:
+        target_price_col = price_col
+    elif region_cols:
+        target_price_col = region_cols[0]
+    else:
+        numeric_cols = [
+            c
+            for c in df_rate.columns
+            if any(k in c for k in ["円", "送料", "料金", "価格", "コスト"])
+        ]
+        target_price_col = numeric_cols[0] if numeric_cols else df_rate.columns[-1]
 
     # サイズ上限列・重量上限列の特定
     size_limit_cols = [
@@ -368,7 +436,6 @@ def load_all_masters():
                     }
                 )
     except Exception:
-        # 「配送ルール管理」シートがまだ無い場合のフォールバック
         rules_config = [
             {
                 "sheet": "ヤフオクおてがる配送(日本郵便)",
@@ -441,6 +508,7 @@ def load_all_masters():
                 "max_weight_kg": cfg.get("max_weight_kg"),
                 "special_key": cfg.get("special_key", ""),
                 "custom_check": cfg.get("custom_check", None),
+                "region_cols": detect_region_price_cols(df_s),
             }
         except Exception:
             pass
@@ -480,6 +548,25 @@ with tabs[0]:
 
 with tabs[1]:
     if shipping_masters:
+        # 複数地域列を持つ配送ルールがあれば地域切り替えUIを表示
+        multi_region_rules = {
+            r_name: r_info["region_cols"]
+            for r_name, r_info in shipping_masters.items()
+            if len(r_info.get("region_cols", [])) > 1
+        }
+        selected_region_map = {}
+
+        if multi_region_rules:
+            st.markdown("##### 🌍 地域別料金列の切り替え")
+            reg_cols_ui = st.columns(min(len(multi_region_rules), 3))
+            for idx_reg, (r_name, r_cols) in enumerate(multi_region_rules.items()):
+                with reg_cols_ui[idx_reg % len(reg_cols_ui)]:
+                    selected_region_map[r_name] = st.selectbox(
+                        f"{r_name} の地域",
+                        options=r_cols,
+                        key=f"box_tab_region_{r_name}",
+                    )
+
         c1, c2, c3 = st.columns([2, 1, 1])
         with c1:
             selected_rules_multi = st.multiselect(
@@ -505,18 +592,41 @@ with tabs[1]:
                 key="box_tab_display_mode",
             )
 
-        target_rules = selected_rules_multi if selected_rules_multi else list(shipping_masters.keys())
+        target_rules = (
+            selected_rules_multi if selected_rules_multi else list(shipping_masters.keys())
+        )
         df_boxes_view = df_boxes.copy()
 
-        # ルールごとの金額列・ステータス列を作成
+        # 基準となる判定重量（最初の対象ルール基準、または容積係数設定ルールの最大値）
+        ref_weights = []
+        for _, b_row in df_boxes_view.iterrows():
+            box_wt = float(clean_decimal(b_row.get("箱重量(kg)", 0))) + extra_wt
+            w = float(clean_decimal(b_row.get("幅(cm)", 0)))
+            h = float(clean_decimal(b_row.get("高さ(cm)", 0)))
+            d = float(clean_decimal(b_row.get("奥行(cm)", 0)))
+            max_w = box_wt
+            for r_name in target_rules:
+                div = shipping_masters[r_name].get("divisor", 0.0)
+                if div and div > 0:
+                    max_w = max(max_w, (w * h * d) / div)
+            ref_weights.append(round(max_w, 3))
+        df_boxes_view["最大判定重量(kg)"] = ref_weights
+
+        # ルールごとの金額列を作成
         rule_amount_cols = {}
         for r_name in target_rules:
             r_info = shipping_masters[r_name]
-            col_label = f"{r_name} [{'箱+送' if display_mode == '箱代＋送料(円)' else '送料'}]"
+            chosen_region = selected_region_map.get(r_name)
+            mode_tag = "箱+送" if display_mode == "箱代＋送料(円)" else "送料"
+            col_label = (
+                f"{r_name} [{chosen_region} / {mode_tag}]"
+                if chosen_region
+                else f"{r_name} [{mode_tag}]"
+            )
             amounts = []
             for _, b_row in df_boxes_view.iterrows():
                 fee, status, _ = estimate_shipping_for_box(
-                    b_row, r_info, extra_weight_kg=extra_wt
+                    b_row, r_info, extra_weight_kg=extra_wt, price_col=chosen_region
                 )
                 box_price = int(clean_decimal(b_row.get("箱単価(円)", 0)))
                 if fee is None:
@@ -544,12 +654,14 @@ with tabs[1]:
                 best_prices.append(pd.NA)
                 best_rules.append("対応不可")
 
-        df_boxes_view.insert(len(df_boxes.columns), "最安ルール", best_rules)
-        df_boxes_view.insert(len(df_boxes.columns) + 1, f"最安{display_mode}", best_prices)
+        insert_pos = len(df_boxes.columns)
+        df_boxes_view.insert(insert_pos, "最安ルール", best_rules)
+        df_boxes_view.insert(insert_pos + 1, f"最安{display_mode}", best_prices)
 
         st.dataframe(df_boxes_view, use_container_width=True)
     else:
         st.dataframe(df_boxes, use_container_width=True)
+
 for idx, (sheet_name, rule_info) in enumerate(shipping_masters.items()):
     with tabs[idx + 2]:
         zone_badge = "🇯🇵 国内発送" if rule_info["zone"] == "dom" else "🌏 海外発送"
@@ -566,8 +678,15 @@ for idx, (sheet_name, rule_info) in enumerate(shipping_masters.items()):
             limits_parts.append(f"特殊:{rule_info['special_key']}")
         limits_str = " / ".join(limits_parts) if limits_parts else "なし"
 
+        reg_info_str = (
+            f" ｜ 地域列: {', '.join(rule_info['region_cols'])}"
+            if rule_info.get("region_cols")
+            else ""
+        )
+
         st.caption(
             f"区分: {zone_badge} ｜ 計算方式: {rule_info['type']} ｜ "
-            f"容積係数: {rule_info['divisor']:g} ｜ ⛽ 燃料サーチャージ: **{fuel_pct:.1f}%** ｜ 制限: {limits_str}"
+            f"容積係数: {rule_info['divisor']:g} ｜ ⛽ 燃料サーチャージ: **{fuel_pct:.1f}%** ｜ "
+            f"制限: {limits_str}{reg_info_str}"
         )
         st.dataframe(rule_info["df"], use_container_width=True)
